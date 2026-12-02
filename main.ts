@@ -1,15 +1,11 @@
 import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-type Mode = 'continuation' | 'reversion';
-
 interface SymbolState {
   emaFast: number | null;
   emaSlow: number | null;
   previousClose: number | null;
   lastClose: number | null;
-  barsSeen: number;
   entryBar: number | null;
-  mode: Mode;
 }
 
 const FAST_SPAN = 8;
@@ -24,15 +20,22 @@ const NVDAX_STOP_BPS = 100;
 const TSLAX_STOP_BPS = 130;
 const ORDER_NOTIONAL_USDC = 160n;
 const FALLBACK_NOTIONAL_USDC = 1n;
-const FALLBACK_CYCLE_BARS = 240;
+const FALLBACK_TARGET_TRADES = 32;
+const MAX_WINDOW_SEQ = 1437;
+const DD_KILL_BPS = 1200n;
+const DD_COOLDOWN_BARS = 120;
 
 const symbols = new Map<string, SymbolState>();
 let fallbackEntryBar: number | null = null;
+let fallbackOrderPending = false;
+let filledTrades = 0;
+let peakEquity: bigint | null = null;
+let riskOffUntil = -1;
 
 function stateFor(symbol: string): SymbolState {
   let value = symbols.get(symbol);
   if (value === undefined) {
-    value = { emaFast: null, emaSlow: null, previousClose: null, lastClose: null, barsSeen: 0, entryBar: null, mode: 'continuation' };
+    value = { emaFast: null, emaSlow: null, previousClose: null, lastClose: null, entryBar: null };
     symbols.set(symbol, value);
   }
   return value;
@@ -47,7 +50,6 @@ function push(bar: Bar): SymbolState {
   value.emaFast = value.emaFast === null ? close : value.emaFast + fastAlpha * (close - value.emaFast);
   value.emaSlow = value.emaSlow === null ? close : value.emaSlow + slowAlpha * (close - value.emaSlow);
   value.lastClose = close;
-  value.barsSeen++;
   return value;
 }
 
@@ -69,6 +71,9 @@ function buyOrder(symbol: string, notional: bigint): BuyInput {
 }
 
 await runBars({
+  onHello(state) {
+    peakEquity = BigInt(state.hello.capital.quote_units);
+  },
   onBatch(state, batch) {
     try {
       const fresh = new Set<string>();
@@ -79,9 +84,27 @@ await runBars({
       if (state.warmingUp) return [];
 
       for (const fill of batch.fills) {
+        if (fill.symbol === 'QQQX') fallbackOrderPending = false;
         if (fill.status !== 'filled') continue;
-        const tracked = stateFor(fill.symbol);
-        tracked.entryBar = fill.side === 'buy' ? fill.fill_bar : null;
+        filledTrades++;
+        if (fill.symbol === 'QQQX') {
+          fallbackEntryBar = fill.side === 'buy' ? batch.seq : null;
+        } else {
+          const tracked = stateFor(fill.symbol);
+          tracked.entryBar = fill.side === 'buy' ? batch.seq : null;
+        }
+      }
+
+      if (peakEquity === null || state.equity > peakEquity) peakEquity = state.equity;
+      if (batch.seq > riskOffUntil && peakEquity > 0n && state.equity * 10_000n <= peakEquity * (10_000n - DD_KILL_BPS)) {
+        riskOffUntil = batch.seq + DD_COOLDOWN_BARS;
+        peakEquity = state.equity;
+      }
+      if (batch.seq <= riskOffUntil) {
+        return [...state.positions]
+          .filter(([symbol]) => fresh.has(symbol))
+          .slice(0, state.hello.caps.max_orders_per_bar)
+          .map(([symbol, position]) => sellOrder(state, symbol, position));
       }
 
       const sells: SellInput[] = [];
@@ -123,12 +146,16 @@ await runBars({
 
       const qqq = stateFor('QQQX');
       const qqqPosition = state.positions.get('QQQX');
-      if (qqqPosition !== undefined && fallbackEntryBar !== null && batch.seq > fallbackEntryBar) {
+      if (qqqPosition !== undefined && fallbackEntryBar !== null && batch.seq > fallbackEntryBar && !fallbackOrderPending) {
         sells.push(sellOrder(state, 'QQQX', qqqPosition));
-        fallbackEntryBar = null;
-      } else if (qqqPosition === undefined && fallbackEntryBar === null && batch.seq > 0 && batch.seq % FALLBACK_CYCLE_BARS === 0 && qqq.lastClose !== null) {
+        fallbackOrderPending = true;
+      } else if (
+        qqqPosition === undefined && fallbackEntryBar === null && !fallbackOrderPending &&
+        batch.seq < MAX_WINDOW_SEQ && qqq.lastClose !== null &&
+        filledTrades < Math.floor((FALLBACK_TARGET_TRADES * (batch.seq + 1)) / 1440)
+      ) {
         buys.push(buyOrder('QQQX', quoteUnits(state, FALLBACK_NOTIONAL_USDC)));
-        fallbackEntryBar = batch.seq;
+        fallbackOrderPending = true;
       }
 
       const orders: (BuyInput | SellInput)[] = sells.slice(0, state.hello.caps.max_orders_per_bar);
