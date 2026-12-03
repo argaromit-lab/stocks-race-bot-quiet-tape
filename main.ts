@@ -5,17 +5,20 @@ interface SymbolState {
   emaSlow: number | null;
   previousClose: number | null;
   lastClose: number | null;
-  entryBar: number | null;
+  cooldownUntil: number;
+  peakBps: bigint | null;
 }
 
 const FAST_SPAN = 8;
 const SLOW_SPAN = 30;
-const NVDAX_ENTRY_BPS = 35;
+const NVDAX_ENTRY_COST_MULTIPLIER = 1.5;
 const TSLAX_ENTRY_BPS = 35;
-const MAX_HOLD_NVDAX = 14;
-const MAX_HOLD_TSLAX = 18;
+const ENTRY_COOLDOWN_BARS = 5;
 const MAX_SLIPPAGE_BPS = 250;
 const TAKE_PROFIT_BPS = 90;
+const NVDAX_TAKE_PROFIT_COST_MULTIPLIER = 4;
+const NVDAX_TRAIL_ACTIVATION_COST_MULTIPLIER = 2;
+const NVDAX_TRAIL_DISTANCE_COST_MULTIPLIER = 1;
 const NVDAX_STOP_BPS = 100;
 const TSLAX_STOP_BPS = 130;
 const ORDER_NOTIONAL_USDC = 160n;
@@ -35,7 +38,7 @@ let riskOffUntil = -1;
 function stateFor(symbol: string): SymbolState {
   let value = symbols.get(symbol);
   if (value === undefined) {
-    value = { emaFast: null, emaSlow: null, previousClose: null, lastClose: null, entryBar: null };
+    value = { emaFast: null, emaSlow: null, previousClose: null, lastClose: null, cooldownUntil: -1, peakBps: null };
     symbols.set(symbol, value);
   }
   return value;
@@ -91,7 +94,8 @@ await runBars({
           fallbackEntryBar = fill.side === 'buy' ? batch.seq : null;
         } else {
           const tracked = stateFor(fill.symbol);
-          tracked.entryBar = fill.side === 'buy' ? batch.seq : null;
+          if (fill.side === 'sell') tracked.cooldownUntil = batch.seq + ENTRY_COOLDOWN_BARS;
+          if (fill.side === 'buy' && fill.symbol === 'NVDAX') tracked.peakBps = null;
         }
       }
 
@@ -114,16 +118,32 @@ await runBars({
         const tracked = stateFor(symbol);
         const position = state.positions.get(symbol);
         if (position !== undefined) {
-          const heldBars = tracked.entryBar === null ? 0 : Math.max(0, batch.seq - tracked.entryBar);
           const markedBps = valueBps(state, symbol, position);
-          const maxHold = symbol === 'NVDAX' ? MAX_HOLD_NVDAX : MAX_HOLD_TSLAX;
           const stop = symbol === 'NVDAX' ? NVDAX_STOP_BPS : TSLAX_STOP_BPS;
           const fast = tracked.emaFast ?? Number(state.close(symbol) ?? 0n);
           const slow = tracked.emaSlow ?? fast;
           const close = Number(state.close(symbol) ?? 0n);
-          const continuationExit = symbol === 'NVDAX' && close < fast && heldBars >= 2;
+          const orderNotional = quoteUnits(state, ORDER_NOTIONAL_USDC);
+          const projectedImpactBps = state.impactBps(symbol, orderNotional);
+          const roundTripCostBps = projectedImpactBps === null
+            ? null
+            : 2n * (BigInt(state.hello.fees.fee_bps + state.hello.fees.slippage_bps) + projectedImpactBps);
+          const nvdaxTakeProfitBps = roundTripCostBps === null
+            ? null
+            : BigInt(Math.ceil(Number(roundTripCostBps) * NVDAX_TAKE_PROFIT_COST_MULTIPLIER));
+          const nvdaxTrailActivationBps = roundTripCostBps === null
+            ? null
+            : BigInt(Math.ceil(Number(roundTripCostBps) * NVDAX_TRAIL_ACTIVATION_COST_MULTIPLIER));
+          const nvdaxTrailDistanceBps = roundTripCostBps === null
+            ? null
+            : BigInt(Math.ceil(Number(roundTripCostBps) * NVDAX_TRAIL_DISTANCE_COST_MULTIPLIER));
+          if (symbol === 'NVDAX' && (tracked.peakBps === null || markedBps > tracked.peakBps)) tracked.peakBps = markedBps;
+          const takeProfit = symbol === 'NVDAX'
+            ? nvdaxTakeProfitBps !== null && markedBps >= 10_000n + nvdaxTakeProfitBps
+            : markedBps >= 10_000n + BigInt(TAKE_PROFIT_BPS);
+          const trailingExit = symbol === 'NVDAX' && roundTripCostBps !== null && nvdaxTrailActivationBps !== null && nvdaxTrailDistanceBps !== null && tracked.peakBps !== null && tracked.peakBps >= 10_000n + nvdaxTrailActivationBps && tracked.peakBps - markedBps >= nvdaxTrailDistanceBps;
           const reversionExit = symbol === 'TSLAX' && close >= slow;
-          if (markedBps >= 10_000n + BigInt(TAKE_PROFIT_BPS) || markedBps <= 10_000n - BigInt(stop) || heldBars >= maxHold || continuationExit || reversionExit) {
+          if (takeProfit || trailingExit || markedBps <= 10_000n - BigInt(stop) || reversionExit) {
             sells.push(sellOrder(state, symbol, position));
           }
           continue;
@@ -132,11 +152,16 @@ await runBars({
         if (tracked.emaFast === null || tracked.emaSlow === null || tracked.previousClose === null) continue;
         const close = Number(state.close(symbol) ?? 0n);
         if (!Number.isFinite(close) || close <= 0 || tracked.previousClose <= 0) continue;
+        if (batch.seq <= tracked.cooldownUntil) continue;
         const notional = quoteUnits(state, ORDER_NOTIONAL_USDC);
         if (symbol === 'NVDAX') {
           const aboveFastBps = ((close - tracked.emaFast) / tracked.emaFast) * 10_000;
           const rising = close > tracked.previousClose;
-          if (aboveFastBps >= NVDAX_ENTRY_BPS && rising) buys.push(buyOrder(symbol, notional));
+          const projectedImpactBps = state.impactBps(symbol, notional);
+          const roundTripCostBps = projectedImpactBps === null
+            ? Number.POSITIVE_INFINITY
+            : 2 * (state.hello.fees.fee_bps + state.hello.fees.slippage_bps + Number(projectedImpactBps));
+          if (aboveFastBps >= roundTripCostBps * NVDAX_ENTRY_COST_MULTIPLIER && rising) buys.push(buyOrder(symbol, notional));
         } else {
           const belowSlowBps = ((tracked.emaSlow - close) / tracked.emaSlow) * 10_000;
           const falling = close < tracked.previousClose;
